@@ -78,7 +78,7 @@ from utils import (
     revelar_en_explorador,
 )
 from pdf_generator import generar_pdf_recibo
-from recibo import armar_datos as armar_datos_recibo
+from recibo import armar_datos as armar_datos_recibo, parte_unidad
 from unidades import (
     BAULERA,
     COCHERA,
@@ -174,6 +174,7 @@ QLineEdit {{
     font-size: 12px;
 }}
 QLineEdit:focus {{ border-color: {COLOR_ACENTO}; }}
+QLineEdit:read-only {{ color: {COLOR_TEXTO_SUAVE}; background-color: {COLOR_TARJETA}; }}
 
 QPlainTextEdit {{
     background-color: {COLOR_TARJETA_ALT};
@@ -856,6 +857,34 @@ _TEXTO_MODO_RADIO = {MODO_APARTE: "Recibo aparte", MODO_JUNTO: "Junto con depto"
 _CODIGO_MODO_RADIO = {texto: cod for cod, texto in _TEXTO_MODO_RADIO.items()}
 
 _TIPOS_POR_NOMBRE = {nombre_tipo(t): t for t in TIPOS}
+
+# "Edificio" bajo el que se numeran y guardan en el historial los recibos manuales sin
+# edificio elegido (ver DialogoReciboManual y App._recibo_en_blanco). Al no ser un edificio
+# real, no aparece en los selectores normales; se agrega a mano en los historiales si tiene
+# algún recibo o mail registrado (ver _nombres_sidebar_historial/_nombres_sidebar_mails).
+SIN_EDIFICIO = "(Sin edificio)"
+
+
+def _o_blanco(texto, largo=18):
+    """Texto tipeado, o una línea de guiones bajos para completar a mano si quedó vacío."""
+    texto = str(texto or "").strip()
+    return texto if texto else "_" * largo
+
+
+def _nombres_sidebar_historial():
+    """Edificios reales, más «(Sin edificio)» si hay algún recibo manual sin edificio en el historial."""
+    nombres = database.get_nombres_edificios()
+    if any(r.get("edificio") == SIN_EDIFICIO for r in database.get_historial()):
+        nombres = nombres + [SIN_EDIFICIO]
+    return nombres
+
+
+def _nombres_sidebar_mails():
+    """Edificios reales, más «(Sin edificio)» si hay algún mail de un recibo manual sin edificio."""
+    nombres = database.get_nombres_edificios()
+    if any(r.get("edificio") == SIN_EDIFICIO for r in correo.get_mails_enviados()):
+        nombres = nombres + [SIN_EDIFICIO]
+    return nombres
 
 
 # ===========================================================================
@@ -2457,7 +2486,7 @@ class VentanaRegistroEnvios(QDialog):
         cuerpo.setSpacing(0)
         layout_externo.addLayout(cuerpo, 1)
 
-        self._nombres_sidebar = database.get_nombres_edificios()
+        self._nombres_sidebar = _nombres_sidebar_mails()
         self.lista_edificios = _crear_sidebar_edificios(cuerpo, self._nombres_sidebar, self._recargar)
 
         contenedor = QWidget()
@@ -2791,7 +2820,7 @@ class VentanaHistorial(_AbreRecibosMixin, _EnviarPorMailMixin, QDialog):
         layout_externo.addLayout(cuerpo, 1)
 
         self.lista_edificios = _crear_sidebar_edificios(
-            cuerpo, database.get_nombres_edificios(), self._recargar)
+            cuerpo, _nombres_sidebar_historial(), self._recargar)
 
         contenedor = QWidget()
         layout = QVBoxLayout(contenedor)
@@ -3338,6 +3367,446 @@ class VentanaCargarBackup(QDialog):
         self.accept()
 
 
+# ===========================================================================
+# Diálogo: recibo manual (datos cargados en el momento, sin depender de que la
+# unidad o el edificio estén dados de alta)
+# ===========================================================================
+
+class DialogoReciboManual(QDialog):
+    """
+    Genera un recibo con datos cargados a mano en el momento. Si se elige un edificio,
+    completa la parte de arriba (dirección, CUIT, administrador) y permite elegir una
+    unidad real para autocompletar sus datos, editables después igual. Lo que quede
+    vacío sale en el recibo como una línea en blanco para completar a mano. Toma la
+    numeración real del edificio elegido (o la de «(Sin edificio)» si no se elige
+    ninguno) y queda guardado en el historial como cualquier otro recibo.
+    """
+
+    _ESTADO_BLANCO = "(Dejar en blanco)"
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Recibo manual")
+        self.setModal(True)
+        self._por_id = {}         # id de unidad -> unidad, del edificio elegido
+        self._emails_unidad = {}  # inquilino1/2, dueno1/2 de la unidad real elegida (si tiene)
+        self._sembrando = False       # True mientras el propio código escribe en asunto/cuerpo
+        self._asunto_cuerpo_a_mano = False   # True apenas la persona los toca: deja de auto-actualizarlos
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(10)
+
+        nota = QLabel("Lo que dejes vacío sale en el recibo como una línea en blanco para completar a mano.")
+        nota.setStyleSheet(f"color: {COLOR_TEXTO_SUAVE}; font-size: 11px; background: transparent;")
+        layout.addWidget(nota)
+
+        grilla = QGridLayout()
+        grilla.setHorizontalSpacing(10)
+        grilla.setVerticalSpacing(6)
+
+        grilla.addWidget(QLabel("Edificio:"), 0, 0)
+        self.combo_edificio = QComboBox()
+        self.combo_edificio.addItem("(Ninguno, todo a mano)")
+        self.combo_edificio.addItems(database.get_nombres_edificios())
+        _estilizar_combo(self.combo_edificio)
+        self.combo_edificio.currentIndexChanged.connect(self._al_elegir_edificio)
+        grilla.addWidget(self.combo_edificio, 0, 1, 1, 3)
+
+        grilla.addWidget(QLabel("Unidad del edificio:"), 1, 0)
+        self.combo_unidad_real = QComboBox()
+        self.combo_unidad_real.addItem("(Ninguna, todo a mano)")
+        _estilizar_combo(self.combo_unidad_real)
+        self.combo_unidad_real.setEnabled(False)
+        self.combo_unidad_real.currentIndexChanged.connect(self._al_elegir_unidad_real)
+        grilla.addWidget(self.combo_unidad_real, 1, 1, 1, 3)
+
+        self.campo_direccion = QLineEdit()
+        grilla.addWidget(QLabel("Dirección y localidad del consorcio:"), 2, 0)
+        grilla.addWidget(self.campo_direccion, 2, 1, 1, 3)
+
+        self.campo_cuit_edificio = QLineEdit()
+        grilla.addWidget(QLabel("C.U.I.T. del consorcio:"), 3, 0)
+        grilla.addWidget(self.campo_cuit_edificio, 3, 1)
+        self.campo_admin_nombre = QLineEdit()
+        grilla.addWidget(QLabel("Administrador:"), 3, 2)
+        grilla.addWidget(self.campo_admin_nombre, 3, 3)
+
+        self.campo_admin_cuit = QLineEdit()
+        grilla.addWidget(QLabel("C.U.I.T. del administrador:"), 4, 0)
+        grilla.addWidget(self.campo_admin_cuit, 4, 1)
+        self.campo_admin_rpac = QLineEdit()
+        grilla.addWidget(QLabel("RPAC:"), 4, 2)
+        grilla.addWidget(self.campo_admin_rpac, 4, 3)
+
+        grilla.addWidget(QLabel("Tipo de unidad:"), 5, 0)
+        self._fila_tipo, self._botones_tipo = _crear_grupo_radio([nombre_tipo(t) for t in TIPOS])
+        _marcar_radio(self._fila_tipo, self._botones_tipo, nombre_tipo(DEPTO))
+        grilla.addWidget(self._fila_tipo, 5, 1, 1, 3)
+
+        self.campo_piso = QLineEdit()
+        grilla.addWidget(QLabel("Piso:"), 6, 0)
+        grilla.addWidget(self.campo_piso, 6, 1)
+        self.campo_unidad = QLineEdit()
+        grilla.addWidget(QLabel("Letra o número:"), 6, 2)
+        grilla.addWidget(self.campo_unidad, 6, 3)
+
+        self.campo_uf = QLineEdit()
+        grilla.addWidget(QLabel("Unidad funcional (UF):"), 7, 0)
+        grilla.addWidget(self.campo_uf, 7, 1)
+        self.campo_importe = QLineEdit()
+        grilla.addWidget(QLabel("Importe:"), 7, 2)
+        grilla.addWidget(self.campo_importe, 7, 3)
+
+        self.campo_dueno = QLineEdit()
+        grilla.addWidget(QLabel("Dueño:"), 8, 0)
+        grilla.addWidget(self.campo_dueno, 8, 1)
+        self.campo_inquilino = QLineEdit()
+        grilla.addWidget(QLabel("Inquilino:"), 8, 2)
+        grilla.addWidget(self.campo_inquilino, 8, 3)
+
+        self.campo_expensas_de = QLineEdit(obtener_periodos()[0])
+        grilla.addWidget(QLabel("Expensas de:"), 9, 0)
+        grilla.addWidget(self.campo_expensas_de, 9, 1)
+        grilla.addWidget(QLabel("Estado de pago:"), 9, 2)
+        self.combo_estado = QComboBox()
+        self.combo_estado.addItems([self._ESTADO_BLANCO, "Total", "A cta.", "Deuda", "No pagado"])
+        self.combo_estado.setCurrentText("Total")
+        _estilizar_combo(self.combo_estado)
+        grilla.addWidget(self.combo_estado, 9, 3)
+
+        for campo in (self.campo_piso, self.campo_unidad, self.campo_expensas_de):
+            campo.textChanged.connect(self._actualizar_asunto_cuerpo_si_corresponde)
+        self.combo_estado.currentIndexChanged.connect(self._actualizar_asunto_cuerpo_si_corresponde)
+
+        layout.addLayout(grilla)
+
+        # Campos que vienen de la unidad real elegida: se bloquean para no desvincularlos de
+        # sus datos guardados. Importe, expensas de y estado siguen editables siempre: son los
+        # que legítimamente cambian de un recibo a otro.
+        self._campos_bloqueables = [
+            self.campo_piso, self.campo_unidad, self.campo_uf, self.campo_dueno, self.campo_inquilino,
+        ]
+        # Campos que vienen del edificio real elegido: mismo criterio.
+        self._campos_bloqueables_edificio = [
+            self.campo_direccion, self.campo_cuit_edificio,
+            self.campo_admin_nombre, self.campo_admin_cuit, self.campo_admin_rpac,
+        ]
+
+        separador = QFrame()
+        separador.setObjectName("separador")
+        separador.setFrameShape(QFrame.HLine)
+        layout.addWidget(separador)
+
+        self.check_mail = QCheckBox("Enviar por mail al generar")
+        self.check_mail.toggled.connect(self._actualizar_seccion_mail)
+        layout.addWidget(self.check_mail)
+
+        self.fila_destinatarios_unidad = QWidget()
+        fila_dest = QHBoxLayout(self.fila_destinatarios_unidad)
+        fila_dest.setContentsMargins(0, 0, 0, 0)
+        self.check_mail_inquilino = QCheckBox("Inquilino")
+        self.check_mail_dueno = QCheckBox("Dueño")
+        fila_dest.addWidget(self.check_mail_inquilino)
+        fila_dest.addWidget(self.check_mail_dueno)
+        fila_dest.addStretch()
+        layout.addWidget(self.fila_destinatarios_unidad)
+
+        self.fila_email_libre = QWidget()
+        fila_mail = QHBoxLayout(self.fila_email_libre)
+        fila_mail.setContentsMargins(0, 0, 0, 0)
+        fila_mail.addWidget(QLabel("Para:"))
+        self.campo_email = QLineEdit()
+        self.campo_email.setPlaceholderText("direccion@mail.com")
+        fila_mail.addWidget(self.campo_email)
+        layout.addWidget(self.fila_email_libre)
+
+        self.grupo_asunto_cuerpo = QWidget()
+        layout_ac = QVBoxLayout(self.grupo_asunto_cuerpo)
+        layout_ac.setContentsMargins(0, 4, 0, 0)
+        layout_ac.setSpacing(4)
+        for texto_nota in ("Podés modificar el asunto y el cuerpo para este envío:",
+                          "el cambio es solo para este recibo, no se guarda en Mailing."):
+            nota_plantilla = QLabel(texto_nota)
+            nota_plantilla.setStyleSheet(f"color: {COLOR_TEXTO_SUAVE}; font-size: 11px; background: transparent;")
+            layout_ac.addWidget(nota_plantilla)
+        layout_ac.addWidget(QLabel("Asunto:"))
+        self.campo_asunto = QLineEdit()
+        layout_ac.addWidget(self.campo_asunto)
+        layout_ac.addWidget(QLabel("Cuerpo:"))
+        self.campo_cuerpo = QPlainTextEdit()
+        self.campo_cuerpo.setFixedHeight(100)
+        layout_ac.addWidget(self.campo_cuerpo)
+        layout.addWidget(self.grupo_asunto_cuerpo)
+
+        self.campo_asunto.textChanged.connect(self._marcar_asunto_cuerpo_a_mano)
+        self.campo_cuerpo.textChanged.connect(self._marcar_asunto_cuerpo_a_mano)
+
+        botones = QHBoxLayout()
+        boton_generar = QPushButton("Generar recibo")
+        boton_generar.setObjectName("botonAcento")
+        boton_generar.clicked.connect(self._generar)
+        boton_cancelar = QPushButton("Cancelar")
+        boton_cancelar.clicked.connect(self.reject)
+        botones.addWidget(boton_generar)
+        botones.addWidget(boton_cancelar)
+        botones.addStretch()
+        layout.addLayout(botones)
+
+        self.setMinimumWidth(560)
+        self._al_elegir_edificio()
+        self._actualizar_seccion_mail()
+
+    def _es_edificio_real(self):
+        return self.combo_edificio.currentIndex() > 0
+
+    def _tipo(self):
+        return _TIPOS_POR_NOMBRE.get(_radio_seleccionado(self._botones_tipo), DEPTO)
+
+    def _bloquear_campos_unidad(self, bloqueado):
+        for boton in self._botones_tipo.values():
+            boton.setEnabled(not bloqueado)
+        for campo in self._campos_bloqueables:
+            campo.setReadOnly(bloqueado)
+
+    def _al_elegir_edificio(self):
+        es_real = self._es_edificio_real()
+        self.combo_unidad_real.setEnabled(es_real)
+        self.combo_unidad_real.blockSignals(True)
+        self.combo_unidad_real.clear()
+        self.combo_unidad_real.addItem("(Ninguna, todo a mano)")
+        self._por_id = {}
+        for campo in self._campos_bloqueables_edificio:
+            campo.setReadOnly(es_real)
+        if es_real:
+            nombre = self.combo_edificio.currentText()
+            ed = database.get_edificio(nombre) or {}
+            self.campo_direccion.setText(
+                ", ".join(p for p in (ed.get("direccion", ""), ed.get("localidad", "")) if p))
+            self.campo_cuit_edificio.setText(ed.get("cuit", ""))
+            self.campo_admin_nombre.setText(ed.get("admin_nombre", ""))
+            self.campo_admin_cuit.setText(ed.get("admin_cuit", ""))
+            self.campo_admin_rpac.setText(ed.get("admin_rpac", ""))
+            unidades = database.get_unidades_por_edificio(nombre)
+            self._por_id = indice_por_id(unidades)
+            for u, _nivel in ordenar_con_asociadas(unidades):
+                self.combo_unidad_real.addItem(etiqueta_unidad(u, self._por_id), u["id"])
+        else:
+            for campo in self._campos_bloqueables_edificio:
+                campo.clear()
+        self.combo_unidad_real.blockSignals(False)
+        self._al_elegir_unidad_real()
+
+    def _al_elegir_unidad_real(self):
+        idx = self.combo_unidad_real.currentIndex()
+        u = self._por_id.get(self.combo_unidad_real.itemData(idx)) if idx > 0 else None
+        if not u:
+            self._bloquear_campos_unidad(False)
+            self.campo_piso.clear()
+            self.campo_unidad.clear()
+            self.campo_uf.clear()
+            self.campo_dueno.clear()
+            self.campo_inquilino.clear()
+            self._emails_unidad = {}
+            self._actualizar_seccion_mail()
+            return
+        _marcar_radio(self._fila_tipo, self._botones_tipo, nombre_tipo(u.get("tipo")))
+        self.campo_piso.setText(u.get("piso", ""))
+        self.campo_unidad.setText(u.get("unidad", ""))
+        self.campo_uf.setText(u.get("uf", ""))
+        self.campo_dueno.setText(u.get("dueno", ""))
+        self.campo_inquilino.setText(u.get("inquilino", ""))
+        importe_u = u.get("importe", "")
+        self.campo_importe.setText(importe_u if parse_importe(importe_u) else "")
+        self._bloquear_campos_unidad(True)
+        self._emails_unidad = correo.get_emails_unidad(u["id"])
+        self._actualizar_seccion_mail()
+
+    def _actualizar_seccion_mail(self):
+        activo = self.check_mail.isChecked()
+        inq = [e for e in (self._emails_unidad.get("inquilino1"), self._emails_unidad.get("inquilino2")) if e]
+        due = [e for e in (self._emails_unidad.get("dueno1"), self._emails_unidad.get("dueno2")) if e]
+        tiene_mails_unidad = bool(inq or due)
+
+        self.fila_destinatarios_unidad.setVisible(activo and tiene_mails_unidad)
+        self.fila_email_libre.setVisible(activo and not tiene_mails_unidad)
+        self.campo_email.setEnabled(activo)
+        if tiene_mails_unidad:
+            self.check_mail_inquilino.setText(f"Inquilino ({', '.join(inq)})" if inq else "Inquilino (sin mail)")
+            self.check_mail_inquilino.setEnabled(bool(inq))
+            self.check_mail_inquilino.setChecked(bool(inq))
+            self.check_mail_dueno.setText(f"Dueño ({', '.join(due)})" if due else "Dueño (sin mail)")
+            self.check_mail_dueno.setEnabled(bool(due))
+            self.check_mail_dueno.setChecked(bool(due))
+
+        if activo and not self._asunto_cuerpo_a_mano:
+            self._sembrar_asunto_cuerpo_default()
+        self.grupo_asunto_cuerpo.setVisible(activo)
+
+    def _marcar_asunto_cuerpo_a_mano(self):
+        if not self._sembrando:
+            self._asunto_cuerpo_a_mano = True
+
+    def _actualizar_asunto_cuerpo_si_corresponde(self):
+        if self.check_mail.isChecked() and not self._asunto_cuerpo_a_mano:
+            self._sembrar_asunto_cuerpo_default()
+
+    def _sembrar_asunto_cuerpo_default(self):
+        es_real = self._es_edificio_real()
+        estado_sel = self.combo_estado.currentText()
+        gastos_de = ("" if estado_sel == self._ESTADO_BLANCO
+                    else pagos.gastos_de_estado(estado_sel, obtener_periodos()[1]))
+        variables = {
+            "edificio": self.combo_edificio.currentText() if es_real else SIN_EDIFICIO,
+            "unidad": parte_unidad({"tipo": self._tipo(), "piso": self.campo_piso.text(),
+                                    "unidad": self.campo_unidad.text()}),
+            "expensas_de": self.campo_expensas_de.text().strip(),
+            "gastos_de": gastos_de,
+        }
+        if es_real:
+            asunto_tpl, cuerpo_tpl = correo.get_plantilla(self.combo_edificio.currentText())
+        else:
+            asunto_tpl, cuerpo_tpl = correo.ASUNTO_DEFECTO, correo.CUERPO_DEFECTO
+        self._sembrando = True
+        try:
+            self.campo_asunto.setText(asunto_tpl.format(**variables))
+            self.campo_cuerpo.setPlainText(cuerpo_tpl.format(**variables))
+        except Exception:
+            self.campo_asunto.setText(correo.ASUNTO_DEFECTO)
+            self.campo_cuerpo.setPlainText(correo.CUERPO_DEFECTO)
+        finally:
+            self._sembrando = False
+
+    def _generar(self):
+        es_real = self._es_edificio_real()
+        edificio = self.combo_edificio.currentText() if es_real else SIN_EDIFICIO
+
+        tipo = self._tipo()
+        piso = self.campo_piso.text().strip()
+        unidad_txt = self.campo_unidad.text().strip()
+        if not unidad_txt:
+            QMessageBox.warning(self, "Datos incompletos", "Completá la letra o número de la unidad.")
+            return
+
+        importe_texto = self.campo_importe.text().strip()
+        importe = parse_importe(importe_texto) if importe_texto else 0.0
+
+        estado_sel = self.combo_estado.currentText()
+        estado_blanco = estado_sel == self._ESTADO_BLANCO
+        estado = "" if estado_blanco else estado_sel
+        expensas_de = self.campo_expensas_de.text().strip() or obtener_periodos()[0]
+        gastos_de = "_" * 14 if estado_blanco else pagos.gastos_de_estado(estado_sel, obtener_periodos()[1])
+
+        try:
+            cuit_edificio = normalizar_cuit(self.campo_cuit_edificio.text())
+            cuit_admin = normalizar_cuit(self.campo_admin_cuit.text())
+        except ValueError as e:
+            QMessageBox.warning(self, "CUIT inválido", str(e))
+            return
+
+        destinatarios = []
+        if self.check_mail.isChecked():
+            if self.fila_destinatarios_unidad.isVisible():
+                if self.check_mail_inquilino.isChecked():
+                    destinatarios += [e for e in (self._emails_unidad.get("inquilino1"),
+                                                  self._emails_unidad.get("inquilino2")) if e]
+                if self.check_mail_dueno.isChecked():
+                    destinatarios += [e for e in (self._emails_unidad.get("dueno1"),
+                                                  self._emails_unidad.get("dueno2")) if e]
+            else:
+                email = self.campo_email.text().strip()
+                if email:
+                    destinatarios = [email]
+            if not destinatarios:
+                QMessageBox.warning(self, "Mail inválido", "Elegí al menos un destinatario para enviarlo.")
+                return
+            invalidos = [d for d in destinatarios if not correo.es_email_valido(d)]
+            if invalidos:
+                QMessageBox.warning(self, "Mail inválido", "Dirección inválida: " + ", ".join(invalidos))
+                return
+            if not correo.existe_smtp():
+                QMessageBox.warning(
+                    self, "Configuración SMTP",
+                    "No hay una configuración SMTP cargada (Administrar → Mailing → Configuración SMTP).")
+                return
+
+        datos_edificio = {
+            "direccion": _o_blanco(self.campo_direccion.text(), 32), "localidad": "",
+            "cuit": cuit_edificio or "_" * 13,
+            "admin_nombre": _o_blanco(self.campo_admin_nombre.text(), 22),
+            "admin_cuit": cuit_admin or "_" * 13,
+            "admin_rpac": _o_blanco(self.campo_admin_rpac.text(), 6),
+        }
+        unidad = {
+            "tipo": tipo, "piso": piso, "unidad": unidad_txt,
+            "uf": _o_blanco(self.campo_uf.text(), 5),
+            "dueno": _o_blanco(self.campo_dueno.text(), 18),
+            "inquilino": _o_blanco(self.campo_inquilino.text(), 32),
+        }
+        inmobiliaria = database.get_inmobiliaria()
+
+        try:
+            numero = database.get_next_numero(edificio)
+            numero_fmt = f"{numero:03d}"
+            carpeta_destino = database.crear_carpeta_edificio(edificio)
+            ruta_pdf, _nombre = nombre_archivo_recibo(
+                edificio, piso, unidad_txt, expensas_de, numero, carpeta_destino, tipo=tipo)
+
+            datos_pdf = armar_datos_recibo(
+                numero=numero, fecha=date.today(), edificio=edificio, datos_edificio=datos_edificio,
+                unidad=unidad, agrupadas=(), expensas_de=expensas_de, gastos_de=gastos_de,
+                estado=(None if estado_blanco else estado_sel), importe=importe, inmobiliaria=inmobiliaria,
+            )
+            if not importe_texto:
+                datos_pdf["IMPORTE"] = "_" * 10
+                datos_pdf["IMPORTE_LETRAS"] = "_" * 28
+            if estado_blanco:
+                datos_pdf["FRASE_PAGO"] = "_" * 70
+
+            generar_pdf_recibo(datos_pdf, ruta_pdf)
+
+            registro = {
+                "numero_recibo": numero_fmt, "edificio": edificio, "fecha": fecha_hoy_es(),
+                "expensas_de": expensas_de, "gastos_de": gastos_de, "piso": piso, "tipo": tipo,
+                "unidad": unidad_txt, "inquilino": unidad["inquilino"], "importe": f"{importe:.2f}",
+                "archivo": os.path.relpath(ruta_pdf, config.BASE_DIR), "unidad_id": "",
+                "datos_completos": "1", "uf": unidad["uf"], "dueno": unidad["dueno"],
+                "asociadas": "", "estado": estado,
+                "edificio_direccion": datos_edificio["direccion"], "edificio_localidad": "",
+                "edificio_cuit": datos_edificio["cuit"],
+                "admin_nombre": datos_edificio["admin_nombre"], "admin_cuit": datos_edificio["admin_cuit"],
+                "admin_rpac": datos_edificio["admin_rpac"],
+                "inmo_nombre": inmobiliaria.get("nombre", ""), "inmo_subtitulo": inmobiliaria.get("subtitulo", ""),
+                "inmo_direccion": inmobiliaria.get("direccion", ""),
+                "inmo_telefono": inmobiliaria.get("telefono", ""), "inmo_email": inmobiliaria.get("email", ""),
+            }
+            database.append_historial(registro)
+        except Exception as e:
+            manejar_error("No se pudo generar el recibo", e, self)
+            return
+
+        if self.check_mail.isChecked():
+            smtp = correo.get_smtp()
+            asunto, cuerpo = self.campo_asunto.text(), self.campo_cuerpo.toPlainText()
+            fallas = []
+            for destinatario in destinatarios:
+                try:
+                    ok, detalle = correo.enviar_mail(smtp, destinatario, asunto, cuerpo, ruta_pdf,
+                                                     cc=correo.obtener_cc())
+                    correo.registrar_envio(edificio, registro, destinatario, ok, detalle or "")
+                    if not ok:
+                        fallas.append(f"{destinatario}: {detalle}")
+                except Exception as e:
+                    manejar_error("No se pudo enviar el mail", e, self)
+            if fallas:
+                QMessageBox.warning(self, "No se pudo enviar a algunas direcciones", "\n".join(fallas))
+
+        abierto, _error = abrir_pdf(ruta_pdf)
+        if not abierto:
+            QMessageBox.information(self, "Recibo generado", f"Recibo generado en:\n\n{ruta_pdf}")
+        self.accept()
+
+
 class App(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -3622,9 +4091,17 @@ class App(QMainWindow):
         boton_planilla = QPushButton("Abrir planilla de pagos")
         boton_planilla.setCursor(Qt.PointingHandCursor)
         boton_planilla.clicked.connect(self._abrir_planilla_pagos)
+        boton_manual = QPushButton("Recibo manual...")
+        boton_manual.setCursor(Qt.PointingHandCursor)
+        boton_manual.clicked.connect(self._abrir_recibo_manual)
+        boton_en_blanco = QPushButton("Recibo en blanco")
+        boton_en_blanco.setCursor(Qt.PointingHandCursor)
+        boton_en_blanco.clicked.connect(self._recibo_en_blanco)
         pie.addWidget(boton_todas)
         pie.addWidget(boton_ninguna)
         pie.addWidget(boton_planilla)
+        pie.addWidget(boton_manual)
+        pie.addWidget(boton_en_blanco)
         pie.addStretch()
         boton_generar = QPushButton("Generar recibos PDF")
         boton_generar.setObjectName("botonPrimario")
@@ -3885,6 +4362,59 @@ class App(QMainWindow):
         ok, mensaje = abrir_pdf(ruta)
         if not ok:
             QMessageBox.information(self, "Planilla de pagos", mensaje)
+
+    def _abrir_recibo_manual(self):
+        DialogoReciboManual(self).exec()
+        self._recargar_unidades()
+
+    def _recibo_en_blanco(self):
+        confirmado = QMessageBox.question(
+            self, "Recibo en blanco",
+            "Se va a generar un recibo completamente en blanco, para imprimir y completar a mano.\n\n¿Generar?")
+        if confirmado != QMessageBox.Yes:
+            return
+        try:
+            datos_edificio = {"direccion": "_" * 32, "localidad": "", "cuit": "_" * 13,
+                              "admin_nombre": "_" * 22, "admin_cuit": "_" * 13, "admin_rpac": "_" * 6}
+            # piso vacío y unidad como un solo bloque de guiones (sin espacio en el medio): así
+            # "Depto-Coch-Local" no tiene dónde partirse en dos líneas al armar el texto.
+            unidad = {"tipo": DEPTO, "piso": "", "unidad": "_" * 9, "uf": "_" * 5,
+                      "dueno": "_" * 18, "inquilino": "_" * 32}
+            inmobiliaria = database.get_inmobiliaria()
+            expensas_de = obtener_periodos()[0]
+            numero = database.get_next_numero(SIN_EDIFICIO)
+            numero_fmt = f"{numero:03d}"
+            carpeta_destino = database.crear_carpeta_edificio(SIN_EDIFICIO)
+            ruta_pdf, _nombre = nombre_archivo_recibo(
+                SIN_EDIFICIO, "", "en_blanco", expensas_de, numero, carpeta_destino, tipo=DEPTO)
+
+            datos_pdf = armar_datos_recibo(
+                numero=numero, fecha=date.today(), edificio=SIN_EDIFICIO, datos_edificio=datos_edificio,
+                unidad=unidad, agrupadas=(), expensas_de=expensas_de, gastos_de=expensas_de,
+                estado="Total", importe=0.0, inmobiliaria=inmobiliaria,
+            )
+            datos_pdf["IMPORTE"] = "_" * 10
+            datos_pdf["IMPORTE_LETRAS"] = "_" * 28
+            generar_pdf_recibo(datos_pdf, ruta_pdf)
+
+            database.append_historial({
+                "numero_recibo": numero_fmt, "edificio": SIN_EDIFICIO, "fecha": fecha_hoy_es(),
+                "expensas_de": expensas_de, "gastos_de": expensas_de, "piso": "", "tipo": DEPTO,
+                "unidad": "en blanco", "inquilino": "", "importe": "0.00",
+                "archivo": os.path.relpath(ruta_pdf, config.BASE_DIR), "unidad_id": "",
+                "datos_completos": "1", "uf": "", "dueno": "", "asociadas": "", "estado": "",
+                "edificio_direccion": "", "edificio_localidad": "", "edificio_cuit": "",
+                "admin_nombre": "", "admin_cuit": "", "admin_rpac": "",
+                "inmo_nombre": inmobiliaria.get("nombre", ""), "inmo_subtitulo": inmobiliaria.get("subtitulo", ""),
+                "inmo_direccion": inmobiliaria.get("direccion", ""),
+                "inmo_telefono": inmobiliaria.get("telefono", ""), "inmo_email": inmobiliaria.get("email", ""),
+            })
+        except Exception as e:
+            manejar_error("No se pudo generar el recibo en blanco", e, self)
+            return
+        abierto, _error = abrir_pdf(ruta_pdf)
+        if not abierto:
+            QMessageBox.information(self, "Recibo en blanco", f"Recibo generado en:\n\n{ruta_pdf}")
 
     # -----------------------------------------------------------------
     # Generación de recibos
