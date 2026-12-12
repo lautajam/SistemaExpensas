@@ -3390,6 +3390,9 @@ class DialogoReciboManual(QDialog):
         self.setModal(True)
         self._por_id = {}         # id de unidad -> unidad, del edificio elegido
         self._emails_unidad = {}  # inquilino1/2, dueno1/2 de la unidad real elegida (si tiene)
+        self._importe_referencia = 0.0  # expensas de la unidad real elegida, para calcular el estado
+        self._deuda_referencia = 0.0    # deuda anterior de esa unidad, según la planilla de pagos
+        self._sembrando_estado = False  # True mientras el propio código escribe en combo_estado
         self._sembrando = False       # True mientras el propio código escribe en asunto/cuerpo
         self._asunto_cuerpo_a_mano = False   # True apenas la persona los toca: deja de auto-actualizarlos
 
@@ -3478,6 +3481,7 @@ class DialogoReciboManual(QDialog):
         for campo in (self.campo_piso, self.campo_unidad, self.campo_expensas_de):
             campo.textChanged.connect(self._actualizar_asunto_cuerpo_si_corresponde)
         self.combo_estado.currentIndexChanged.connect(self._actualizar_asunto_cuerpo_si_corresponde)
+        self.campo_importe.textChanged.connect(self._actualizar_estado_automatico)
 
         layout.addLayout(grilla)
 
@@ -3608,7 +3612,10 @@ class DialogoReciboManual(QDialog):
             self.campo_dueno.clear()
             self.campo_inquilino.clear()
             self._emails_unidad = {}
+            self._importe_referencia = 0.0
+            self._deuda_referencia = 0.0
             self._actualizar_seccion_mail()
+            self._actualizar_estado_automatico()
             return
         _marcar_radio(self._fila_tipo, self._botones_tipo, nombre_tipo(u.get("tipo")))
         self.campo_piso.setText(u.get("piso", ""))
@@ -3617,10 +3624,37 @@ class DialogoReciboManual(QDialog):
         self.campo_dueno.setText(u.get("dueno", ""))
         self.campo_inquilino.setText(u.get("inquilino", ""))
         importe_u = u.get("importe", "")
-        self.campo_importe.setText(importe_u if parse_importe(importe_u) else "")
+        self._importe_referencia = parse_importe(importe_u)
+        self._deuda_referencia = 0.0
+        try:
+            fila = pagos.leer_planilla(self.combo_edificio.currentText(), list(self._por_id.values())
+                                        ).get(str(u["id"]))
+            if fila:
+                self._deuda_referencia = fila["deuda"]
+        except Exception:
+            pass
+        self.campo_importe.setText("0")
         self._bloquear_campos_unidad(True)
         self._emails_unidad = correo.get_emails_unidad(u["id"])
         self._actualizar_seccion_mail()
+        self._actualizar_estado_automatico()
+
+    def _actualizar_estado_automatico(self):
+        # Con una unidad real elegida, el estado se calcula solo, con la misma fórmula y los
+        # mismos datos que ya usa la planilla de pagos (pagos._calcular_estado): el total a
+        # pagar y la deuda anterior salen de ahí, y se comparan contra el importe tipeado.
+        # El combo queda deshabilitado en ese caso (se habilita solo cuando no hay referencia).
+        referencia_valida = self._importe_referencia > 0
+        self.combo_estado.setEnabled(not referencia_valida)
+        if not referencia_valida:
+            return
+        nuevo_estado = pagos._calcular_estado(
+            self._importe_referencia, self._deuda_referencia, self.campo_importe.text())
+        self._sembrando_estado = True
+        try:
+            self.combo_estado.setCurrentText(nuevo_estado)
+        finally:
+            self._sembrando_estado = False
 
     def _actualizar_seccion_mail(self):
         activo = self.check_mail.isChecked()
@@ -3730,9 +3764,13 @@ class DialogoReciboManual(QDialog):
                     "No hay una configuración SMTP cargada (Administrar → Mailing → Configuración SMTP).")
                 return
 
+        # Si es un edificio real, un CUIT vacío significa que el consorcio no tiene CUIT
+        # (se omite la línea entera en el recibo). Sin edificio elegido, vacío significa que
+        # se completa a mano, así que se rellena con guiones.
+        cuit_edificio_final = cuit_edificio if self._es_edificio_real() else (cuit_edificio or "_" * 13)
         datos_edificio = {
             "direccion": _o_blanco(self.campo_direccion.text(), 32), "localidad": "",
-            "cuit": cuit_edificio or "_" * 13,
+            "cuit": cuit_edificio_final,
             "admin_nombre": _o_blanco(self.campo_admin_nombre.text(), 22),
             "admin_cuit": cuit_admin or "_" * 13,
             "admin_rpac": _o_blanco(self.campo_admin_rpac.text(), 6),
@@ -3762,6 +3800,11 @@ class DialogoReciboManual(QDialog):
                 datos_pdf["IMPORTE_LETRAS"] = "_" * 28
             if estado_blanco:
                 datos_pdf["FRASE_PAGO"] = "_" * 70
+            if not self.campo_inquilino.text().strip() and not self.campo_dueno.text().strip():
+                # Sin inquilino ni dueño: "Recibí de" ya tiene su propio renglón para
+                # completar a mano, no hace falta además rellenarlo con guiones bajos.
+                datos_pdf["RECIBI_DE"] = ""
+                datos_pdf["RECIBI_SUFIJO"] = ""
 
             generar_pdf_recibo(datos_pdf, ruta_pdf)
 
@@ -4368,13 +4411,21 @@ class App(QMainWindow):
         self._recargar_unidades()
 
     def _recibo_en_blanco(self):
-        confirmado = QMessageBox.question(
-            self, "Recibo en blanco",
-            "Se va a generar un recibo completamente en blanco, para imprimir y completar a mano.\n\n¿Generar?")
-        if confirmado != QMessageBox.Yes:
+        caja = QMessageBox(self)
+        caja.setWindowTitle("Recibo en blanco")
+        caja.setText(
+            "Se va a generar un recibo completamente en blanco, para imprimir y completar a mano.\n\n"
+            "¿El edificio tiene C.U.I.T.? Algunos consorcios no tienen.")
+        boton_con = caja.addButton("Con C.U.I.T.", QMessageBox.YesRole)
+        boton_sin = caja.addButton("Sin C.U.I.T.", QMessageBox.NoRole)
+        caja.addButton("Cancelar", QMessageBox.RejectRole)
+        caja.exec()
+        clicado = caja.clickedButton()
+        if clicado not in (boton_con, boton_sin):
             return
+        cuit_edificio = "_" * 13 if clicado is boton_con else ""
         try:
-            datos_edificio = {"direccion": "_" * 32, "localidad": "", "cuit": "_" * 13,
+            datos_edificio = {"direccion": "_" * 32, "localidad": "", "cuit": cuit_edificio,
                               "admin_nombre": "_" * 22, "admin_cuit": "_" * 13, "admin_rpac": "_" * 6}
             # piso vacío y unidad como un solo bloque de guiones (sin espacio en el medio): así
             # "Depto-Coch-Local" no tiene dónde partirse en dos líneas al armar el texto.
@@ -4395,6 +4446,17 @@ class App(QMainWindow):
             )
             datos_pdf["IMPORTE"] = "_" * 10
             datos_pdf["IMPORTE_LETRAS"] = "_" * 28
+            # Todo en blanco: la frase de pago también se completa a mano, no fija como "Total".
+            datos_pdf["FRASE_PAGO"] = "_" * 70
+            # Período también a mano: el mes real queda solo en el nombre de archivo/historial.
+            datos_pdf["EXPENSAS_DE"] = "_" * 10
+            datos_pdf["GASTOS_DE"] = "_" * 10
+            # Sin inquilino ni dueño: "Recibí de" ya tiene su propio renglón para completar a
+            # mano, no hace falta además rellenarlo con guiones bajos.
+            datos_pdf["RECIBI_DE"] = ""
+            datos_pdf["RECIBI_SUFIJO"] = ""
+            # Sin firma ni sello: se firma en el momento, en papel.
+            datos_pdf["FIRMA"] = ""
             generar_pdf_recibo(datos_pdf, ruta_pdf)
 
             database.append_historial({

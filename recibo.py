@@ -16,7 +16,7 @@ resto es texto fijo):
     Títulos                EXPENSAS: {EXPENSAS_DE}      RECIBO DE EXPENSAS N° {NUMERO_RECIBO}
                            GASTO DE: {GASTOS_DE}        {FECHA_LINEA} (localidad y fecha de emisión)
     Tabla                  Depto-Coch-Local {UNIDADES} | Unidad Funcional {UF} (solo la del depto) | Propietario {PROPIETARIO}
-    Recibí de              {RECIBI_DE}.-
+    Recibí de              {RECIBI_DE}{RECIBI_SUFIJO}  (".-" si hay nombre, vacío si no)
     Frase                  {FRASE_PAGO}
     Importe                Importe abonado: ${IMPORTE}.-      (Pesos {IMPORTE_LETRAS})
     Notas                  Aviso sobre el comprobante de transferencia y sobre la fecha de acreditación
@@ -304,6 +304,7 @@ def armar_datos(*, numero, fecha, edificio, datos_edificio, unidad, agrupadas, e
         "TAM_PROPIETARIO": ajustar_fuente(dueno, _ANCHO_CELDA, _MAX_CELDA),
         "RECIBI_DE": recibi_de,
         "TAM_RECIBI_DE": ajustar_fuente(recibi_de, _ANCHO_RECIBI, _MAX_RECIBI),
+        "RECIBI_SUFIJO": ".-" if recibi_de else "",
         "FRASE_PAGO": frase_pago(estado),
         "IMPORTE": formato_importe(importe),
         "TAM_IMPORTE": ajustar_fuente(f"Importe abonado: ${formato_importe(importe)}.-", _ANCHO_IMPORTE, _MAX_IMPORTE),
